@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Checks for the sync server. Run with ./Server/run-tests.sh
+
+Drives a real server over real HTTP on a random port, against a library in a
+temporary directory. Nothing is mocked: the conflict rules and the blob store
+are the parts that have to be right, and both live on the far side of a socket
+and a SQLite transaction, which is where mocking them would stop proving
+anything.
+
+Same shape as the Swift harness in Tests/main.swift — expect(), expectEqual(),
+a tick or a cross per line, non-zero exit on failure. No test framework.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import victus_sync  # noqa: E402
+
+failures = 0
+checks = 0
+
+
+def expect(condition, description):
+    global failures, checks
+    checks += 1
+    if condition:
+        print("  ✓ %s" % description)
+    else:
+        failures += 1
+        print("  ✗ %s" % description)
+
+
+def expect_equal(actual, expected, description):
+    global failures, checks
+    checks += 1
+    if actual == expected:
+        print("  ✓ %s" % description)
+    else:
+        failures += 1
+        print("  ✗ %s\n      expected: %r\n      actual:   %r"
+              % (description, expected, actual))
+
+
+def section(title):
+    print("\n%s" % title)
+
+
+# --------------------------------------------------------------------------
+
+TOKEN = "test-token"
+BASE = None
+root = None
+httpd = None
+
+
+def call(method, path, body=None, token=TOKEN, raw=None):
+    """One request. Returns (status, decoded body)."""
+    data = raw if raw is not None else (
+        json.dumps(body).encode("utf-8") if body is not None else None
+    )
+    request = urllib.request.Request(BASE + path, data=data, method=method)
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request) as response:
+            payload = response.read()
+            if method == "HEAD" or not payload:
+                return response.status, None
+            try:
+                return response.status, json.loads(payload)
+            except ValueError:
+                return response.status, payload
+    except urllib.error.HTTPError as error:
+        payload = error.read()
+        try:
+            return error.code, json.loads(payload)
+        except ValueError:
+            return error.code, payload
+
+
+def uuid():
+    return victus_sync.new_uuid()
+
+
+def digest_of(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def record(kind="note", ident=None, payload="text", updated="2026-08-16T10:00:00Z",
+           base=0, blobs=None, category=None, deleted=False):
+    return {
+        "id": ident or uuid(),
+        "kind": kind,
+        "categoryId": category,
+        "payload": payload,
+        "updatedAt": updated,
+        "baseSeq": base,
+        "blobs": blobs or [],
+        "deleted": deleted,
+    }
+
+
+def push(records, client="test"):
+    return call("POST", "/v1/changes",
+                {"protocol": 1, "client": client, "records": records})
+
+
+# --------------------------------------------------------------------------
+
+def main():
+    global BASE, root, httpd
+    root = tempfile.mkdtemp(prefix="victus-sync-test-")
+    httpd = victus_sync.build_server(root, "127.0.0.1", 0, TOKEN)
+    BASE = "http://127.0.0.1:%d" % httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        run()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        shutil.rmtree(root, ignore_errors=True)
+
+    print("\n%s" % ("All %d checks passed." % checks if failures == 0
+                    else "%d of %d checks FAILED." % (failures, checks)))
+    return 1 if failures else 0
+
+
+def run():
+    section("Is it up, and who's asking")
+    status, body = call("GET", "/v1/health", token=None)
+    expect_equal(status, 200, "health answers without a token")
+    expect_equal(body["protocol"], 1, "and says which protocol it speaks")
+    expect_equal(body["head"], 0, "a new library starts at sequence zero")
+
+    status, _ = call("GET", "/v1/changes", token=None)
+    expect_equal(status, 401, "everything else needs one")
+    status, _ = call("GET", "/v1/changes", token="wrong")
+    expect_equal(status, 401, "and the right one")
+    status, _ = call("GET", "/v1/changes")
+    expect_equal(status, 200, "which then lets you in")
+
+    section("Pushing and catching up")
+    note = record(payload="# Mitosis\n\nProphase.")
+    status, body = push([note])
+    expect_equal(status, 200, "a record is accepted")
+    expect_equal(body["applied"][0]["seq"], 1, "and given the first sequence number")
+    expect_equal(body["conflicts"], [], "with nothing to argue about")
+
+    status, body = call("GET", "/v1/changes?since=0")
+    expect_equal(len(body["records"]), 1, "it comes back to a client catching up")
+    expect_equal(body["records"][0]["payload"], "# Mitosis\n\nProphase.",
+                 "with its text intact")
+    expect_equal(body["records"][0]["kind"], "note", "and its kind")
+
+    status, body = call("GET", "/v1/changes?since=1")
+    expect_equal(body["records"], [], "a client that is already current gets nothing")
+
+    # The sequence has to keep moving even when a record is written again, or a
+    # second client would never learn about the edit.
+    edited = dict(note, payload="# Mitosis\n\nAnaphase.", baseSeq=1,
+                  updatedAt="2026-08-16T11:00:00Z")
+    status, body = push([edited])
+    expect_equal(body["applied"][0]["seq"], 2, "editing it moves it to a new sequence")
+    status, body = call("GET", "/v1/changes?since=1")
+    expect_equal(len(body["records"]), 1, "so the edit reaches a client that had the first")
+    expect_equal(body["records"][0]["payload"], "# Mitosis\n\nAnaphase.", "as the new text")
+
+    section("Blobs")
+    audio = b"not really audio, but it is bytes" * 100
+    digest = digest_of(audio)
+    status, _ = call("HEAD", "/v1/blobs/" + digest)
+    expect_equal(status, 404, "a blob that was never sent is not there")
+
+    status, body = call("PUT", "/v1/blobs/" + digest, raw=audio)
+    expect_equal(status, 201, "uploading one works")
+    expect_equal(body["stored"], True, "and says it stored it")
+    status, body = call("PUT", "/v1/blobs/" + digest, raw=audio)
+    expect_equal(status, 200, "uploading it again is accepted")
+    expect_equal(body["stored"], False, "but does no work, because the name is the contents")
+
+    status, payload = call("GET", "/v1/blobs/" + digest)
+    expect_equal(payload, audio, "it comes back byte for byte")
+
+    lying = digest_of(b"something else")
+    status, _ = call("PUT", "/v1/blobs/" + lying, raw=audio)
+    expect_equal(status, 400, "bytes that do not match the digest are refused")
+    expect(not os.path.exists(httpd.store.blob_path(lying)),
+           "and nothing is left behind under a hash that would lie for ever")
+
+    status, _ = call("PUT", "/v1/blobs/not-a-digest", raw=b"x")
+    expect_equal(status, 400, "a path that is not a digest is refused")
+
+    section("A record may not reference a blob that isn't here")
+    absent = digest_of(b"never uploaded")
+    lecture = record(kind="lecture", payload='{"title":"Krebs"}',
+                     blobs=[{"name": "audio.caf", "sha256": absent, "size": 10}])
+    status, body = push([lecture])
+    expect_equal(status, 409, "the push is refused")
+    expect_equal(body["missingBlobs"], [absent], "and it says exactly what is missing")
+
+    lecture["blobs"] = [{"name": "audio.caf", "sha256": digest, "size": len(audio)}]
+    status, body = push([lecture])
+    expect_equal(status, 200, "once the blob is there the record goes in")
+    status, body = call("GET", "/v1/changes?since=0&limit=200")
+    stored = [r for r in body["records"] if r["id"] == lecture["id"]][0]
+    expect_equal(stored["blobs"][0]["name"], "audio.caf", "keeping the name it had on disk")
+
+    section("Two clients editing one note")
+    shared = record(payload="the original", updated="2026-08-16T10:00:00Z")
+    status, body = push([shared], client="macbook")
+    seq = body["applied"][0]["seq"]
+
+    # The mini pushes an edit based on the version it has.
+    mini = dict(shared, payload="the mini's version", baseSeq=seq,
+                updatedAt="2026-08-16T12:00:00Z")
+    status, body = push([mini], client="mini")
+    expect_equal(body["conflicts"], [], "an edit from the client that is up to date is clean")
+
+    # The macbook was offline and still thinks the note is at `seq`.
+    stale = dict(shared, payload="the macbook's version", baseSeq=seq,
+                 updatedAt="2026-08-16T11:00:00Z")
+    status, body = push([stale], client="macbook")
+    expect_equal(len(body["conflicts"]), 1, "an edit from a client that is behind collides")
+    kept = body["conflicts"][0]["keptAs"]
+    expect(kept is not None, "and the losing text is kept rather than dropped")
+
+    status, body = call("GET", "/v1/changes?since=0&limit=200")
+    texts = {r["payload"] for r in body["records"] if r["id"] in (shared["id"], kept)}
+    expect(texts == {"the mini's version", "the macbook's version"},
+           "so both versions of the note survive, which is the whole point")
+    fork = [r for r in body["records"] if r["id"] == kept][0]
+    expect_equal(fork["conflictOf"], shared["id"],
+                 "and the copy points at the note it was forked from")
+
+    section("Two clients editing one event")
+    event = record(kind="event", payload='{"title":"early"}',
+                   updated="2026-08-16T10:00:00Z")
+    status, body = push([event])
+    seq = body["applied"][0]["seq"]
+    later = dict(event, payload='{"title":"later"}', baseSeq=seq,
+                 updatedAt="2026-08-16T13:00:00Z")
+    push([later])
+    earlier = dict(event, payload='{"title":"earlier"}', baseSeq=seq,
+                   updatedAt="2026-08-16T09:00:00Z")
+    status, body = push([earlier])
+    expect_equal(len(body["conflicts"]), 1, "the stale edit collides")
+    expect_equal(body["conflicts"][0]["keptAs"], None,
+                 "and is dropped rather than forked, because an event is a value not prose")
+    status, body = call("GET", "/v1/changes?since=0&limit=200")
+    stored = [r for r in body["records"] if r["id"] == event["id"]][0]
+    expect_equal(json.loads(stored["payload"])["title"], "later",
+                 "the later edit is the one that stands")
+
+    # Fractional seconds are why the times are parsed rather than compared as
+    # strings: "...:05.500Z" sorts before "...:05Z" as text, and after it in time.
+    fractional = dict(event, payload='{"title":"newest"}',
+                      baseSeq=httpd.store.head_seq(),
+                      updatedAt="2026-08-16T13:00:00.500Z")
+    push([fractional])
+    status, body = call("GET", "/v1/changes?since=0&limit=200")
+    stored = [r for r in body["records"] if r["id"] == event["id"]][0]
+    expect_equal(json.loads(stored["payload"])["title"], "newest",
+                 "a time with fractional seconds is compared as a time, not as text")
+
+    section("Deleting")
+    doomed = record(payload="delete me")
+    status, body = push([doomed])
+    seq = body["applied"][0]["seq"]
+    status, body = push([dict(doomed, deleted=True, baseSeq=seq,
+                              updatedAt="2026-08-16T14:00:00Z")])
+    expect_equal(status, 200, "a delete is accepted")
+    status, body = call("GET", "/v1/changes?since=%d" % (seq - 1))
+    tombstones = [r for r in body["records"] if r["id"] == doomed["id"]]
+    expect_equal(len(tombstones), 1, "and reaches a client that was offline for it")
+    expect_equal(tombstones[0]["deleted"], True, "as a deletion")
+    expect_equal(tombstones[0]["payload"], None, "with the text dropped")
+
+    section("What the server refuses")
+    status, body = push([record(ident="not-a-uuid")])
+    expect_equal(status, 400, "an id that is not a UUID")
+    status, body = push([record(kind="nonsense")])
+    expect_equal(status, 400, "a kind it does not know")
+    status, body = push([record(payload=None)])
+    expect_equal(status, 400, "a record with no text")
+    status, body = push([record(
+        blobs=[{"name": "../../.ssh/authorized_keys", "sha256": digest, "size": 1}])])
+    expect_equal(status, 400, "a blob name with a path in it")
+    expect("path" in body["error"], "and says why")
+
+    status, body = call("POST", "/v1/changes",
+                        {"protocol": 99, "records": []})
+    expect_equal(status, 409, "a client speaking a protocol it does not know")
+
+    status, body = call("GET", "/v1/nope")
+    expect_equal(status, 404, "an endpoint that does not exist")
+
+    section("Paging")
+    many = [record(payload="note %d" % n) for n in range(10)]
+    push(many)
+    status, body = call("GET", "/v1/changes?since=0&limit=3")
+    expect_equal(len(body["records"]), 3, "a limit is honoured")
+    expect_equal(body["more"], True, "and it says there is more to come")
+    seqs = [r["seq"] for r in body["records"]]
+    expect_equal(seqs, sorted(seqs), "with the oldest change first")
+
+    # Walking the whole library in pages must land on exactly the same set as
+    # asking for it in one go, or a client would silently skip a note.
+    seen, cursor = [], 0
+    while True:
+        status, page = call("GET", "/v1/changes?since=%d&limit=4" % cursor)
+        seen.extend(r["id"] for r in page["records"])
+        if not page["more"] or not page["records"]:
+            break
+        cursor = page["records"][-1]["seq"]
+    status, body = call("GET", "/v1/changes?since=0&limit=500")
+    expect_equal(sorted(seen), sorted(r["id"] for r in body["records"]),
+                 "and paging through it all sees every record exactly once")
+
+    section("Surviving a restart")
+    head = httpd.store.head_seq()
+    reopened = victus_sync.Store(root)
+    expect_equal(reopened.head_seq(), head,
+                 "the sequence picks up where it left off, so nothing is handed out twice")
+    records, _ = reopened.changes_since(0, 500)
+    expect(len(records) > 0, "and the library is still there")
+
+    section("The token file")
+    # The blank-file case is the one worth pinning down. A truncated write must
+    # never read as "this server wants no token", because that failure would
+    # turn authentication off without anything saying so.
+    spare = tempfile.mkdtemp(prefix="victus-token-test-")
+    try:
+        path = os.path.join(spare, "token")
+        first = victus_sync.load_token(path)
+        expect(len(first) > 20, "a token is made on first run")
+        expect_equal(victus_sync.load_token(path), first,
+                     "and read back afterwards rather than replaced")
+        open(path, "w").close()
+        replaced = victus_sync.load_token(path)
+        expect(replaced and replaced != first,
+               "an empty token file is replaced, never read as no token at all")
+    finally:
+        shutil.rmtree(spare, ignore_errors=True)
+
+    section("A server told not to ask for a token")
+    global BASE
+    open_root = tempfile.mkdtemp(prefix="victus-noauth-test-")
+    open_server = victus_sync.build_server(open_root, "127.0.0.1", 0, None)
+    threading.Thread(target=open_server.serve_forever, daemon=True).start()
+    was = BASE
+    BASE = "http://127.0.0.1:%d" % open_server.server_address[1]
+    try:
+        status, _ = call("GET", "/v1/changes", token=None)
+        expect_equal(status, 200, "changes are served with no Authorization header at all")
+        status, _ = call("GET", "/v1/changes", token="a token it never issued")
+        expect_equal(status, 200, "and one it never issued is ignored rather than refused")
+        status, body = push([{
+            "id": "11111111-2222-3333-4444-555555555555", "kind": "note",
+            "categoryId": None, "updatedAt": "2026-08-18T00:00:00Z",
+            "baseSeq": 0, "deleted": False, "payload": "# open", "blobs": []}])
+        expect_equal(status, 200, "and writing needs no token either")
+        expect_equal(len(body["applied"]), 1, "so the record actually lands")
+    finally:
+        BASE = was
+        open_server.shutdown()
+        open_server.server_close()
+        shutil.rmtree(open_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

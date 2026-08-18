@@ -1,0 +1,48 @@
+[Unit]
+Description=Victus sync server
+Documentation=https://github.com/IckyKitten/victus
+# Ordered after Tailscale rather than requiring it. The server binds localhost
+# and is published by `tailscale serve`, so it is perfectly happy to start
+# before the tailnet is up — it just isn't reachable until it is.
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=victus
+Group=victus
+ExecStart=/usr/local/bin/victus_sync.py --root /var/lib/victus-sync --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=5
+
+# The library is the only thing this needs to write to. Everything else on the
+# Pi is read-only as far as this service is concerned, which costs nothing and
+# means a bug in the blob path handling cannot reach outside one directory.
+StateDirectory=victus-sync
+# 0750, because systemd makes this directory itself and defaults it to 0755 —
+# which quietly overrides the mode install.sh asks for. The token inside is 0600
+# either way, but the blobs are not, and world-readable meant any local account
+# on the Pi could read a lecture recording if it knew the hash.
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/victus-sync
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+# AF_UNIX belongs here alongside the two that carry the traffic. Without it the
+# service still starts and still serves, and then loses its logs the moment
+# anything wants a local socket to write them down — which is the sort of
+# hardening that looks fine until the day you need the journal.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,66 @@
+# Builds the container image and publishes it to ghcr.io on every push to main.
+#
+# This file does nothing in the repository it is committed to. GitHub only runs
+# workflows found in `.github/workflows` at the root of a repository, and in the
+# Victus repository this one sits under `Server/`. It comes alive in the
+# published victus-sync repository, where the mirror puts this directory at the
+# root. That is the point: the thing that builds the image travels with the code
+# it builds, instead of being configured once, elsewhere, and then forgotten.
+
+name: image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # The server's own harness, before anything is published. It drives a real
+  # server over real HTTP and needs nothing but python3, so there is no reason
+  # for a broken build to ever reach the registry the Pi pulls from.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 test_sync.py
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+
+      # Nothing in the Dockerfile executes at build time — it is a base image,
+      # a COPY and some metadata — so arm64 needs no emulation today. This is
+      # here so that the day somebody adds a RUN, the build doesn't fail on the
+      # architecture the Pi actually runs.
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      # GITHUB_TOKEN rather than a personal token, so there is no secret to
+      # create, rotate or leak. It can write packages under this account and
+      # nothing else, and it expires when the job does.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # arm64 is the Pi and the only one that has to work; amd64 is close to
+      # free here and means the image runs on a laptop when something needs
+      # reproducing off the Pi.
+      #
+      # Two tags on purpose. Dockhand watches `latest` and redeploys when the
+      # digest behind it moves; the commit sha is what you pin to when you need
+      # to put a specific build back.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: |
+            ghcr.io/ickykitten/victus-sync:latest
+            ghcr.io/ickykitten/victus-sync:${{ github.sha }}

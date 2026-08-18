@@ -1,0 +1,82 @@
+# The sync server as a Dockhand stack.
+#
+# The image is built by GitHub Actions on every push to main and published to
+# ghcr.io, so this file names an image rather than building one. That is what
+# makes Dockhand's update service work: it can ask the registry whether the tag
+# points at a new digest, which it cannot do for something built on the Pi.
+#
+# A push to main is still the whole release. The chain is: commit, Actions
+# builds and publishes, Dockhand notices the new digest and redeploys.
+#
+# This replaces victus-sync.service, which is still beside it. The unit and
+# install.sh are the way back, and they read and write the same library, so
+# switching either way is stopping one and starting the other.
+
+services:
+  victus-sync:
+    image: ghcr.io/ickykitten/victus-sync:latest
+    container_name: victus-sync
+    restart: unless-stopped
+
+    # Appended to the image's entrypoint, which already fixes --root, --host and
+    # --port. Authentication is off: every request that reaches the port is
+    # accepted, and the boundary is the tailnet instead. `tailscale serve` is
+    # what publishes this, so "reaches the port" means a device on the tailnet
+    # and nothing else — but it does mean *any* device on it, including ones
+    # added later. Delete this line to put the token back; it is still on disk
+    # at /var/lib/victus-sync/token and every client that has it keeps working.
+    command: ["--no-auth"]
+
+    # 127.0.0.1, so the only route in is still `tailscale serve` — which is
+    # already pointed here and needs no change. Publishing on 0.0.0.0 would put
+    # a person's lecture recordings on the house LAN behind nothing but the
+    # bearer token, and the token was never meant to be the security boundary.
+    ports:
+      - "127.0.0.1:8787:8787"
+
+    # The library, exactly where the systemd service left it. A bind mount and
+    # not a named volume, on purpose: this data predates the container and has
+    # to outlive it being deleted and rebuilt, which is what a redeploy does.
+    volumes:
+      - "/var/lib/victus-sync:/data"
+
+    # The uid and gid of the `victus` system account the unit ran as, so every
+    # file in the library keeps the owner it has and the token stays readable at
+    # 0600. Overridable because these numbers are one Pi's and nobody else's —
+    # a second machine sets VICTUS_UID and VICTUS_GID rather than editing this.
+    user: "${VICTUS_UID:-997}:${VICTUS_GID:-985}"
+
+    # Only the log timestamps care, and a hardcoded one says where the person
+    # running it lives. Set TZ in the environment to get local times back.
+    environment:
+      TZ: "${TZ:-Etc/UTC}"
+
+    # What the systemd unit spent twenty lines on, in the four settings Docker
+    # has for it. The server writes to one directory and calls no privileged
+    # syscall, so it can have a read-only root, no capabilities at all, and no
+    # route to gaining any. Its port is above 1024, so it doesn't even want
+    # NET_BIND_SERVICE. Temporary blobs land in the library beside their final
+    # name rather than in /tmp, but the tmpfs is here so that a read-only root
+    # can't be the thing that breaks something later.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # A lecture recording is one long PUT. The default ten seconds would cut one
+    # off mid-flight on every redeploy — the hash check means a truncated blob is
+    # refused rather than stored, so nothing is corrupted, but the client then
+    # has to send the whole 90 MB again.
+    stop_grace_period: 60s
+
+    # Without this the json driver keeps every line since the container was made,
+    # and this one logs a line per request forever on a Pi that boots off an SD
+    # card.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

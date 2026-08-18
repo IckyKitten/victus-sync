@@ -1,0 +1,6 @@
+# The build context is this directory and the image needs one file out of it.
+# Excluding the rest isn't about size — it's that the context is hashed to
+# decide whether to rebuild, so without this a typo fixed in the README would
+# rebuild and restart the server.
+*
+!victus_sync.py
