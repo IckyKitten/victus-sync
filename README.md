@@ -117,6 +117,16 @@ and check.
 
 ### `PUT /v1/blobs/<sha256>` · `GET` · `HEAD`
 
+Every field is checked before anything is stored, and a bad one is a `400`
+naming it rather than a silent coercion: `deleted` must be a JSON boolean (a
+string is truthy in Python and tombstoned the record), `baseSeq` a whole number
+of zero or more, and `updatedAt` a time that parses — an unreadable one used to
+become 1970, which loses every last-write-wins it is ever in.
+
+A body framed with `Transfer-Encoding: chunked` is refused with `411`. This
+server reads a `Content-Length` and nothing else; chunked was previously read as
+a zero-length body and answered "body is not JSON", which is true and useless.
+
 `PUT` verifies the bytes as they arrive and refuses them if they don't hash to
 the name in the URL — without that check the store stops being
 content-addressed the first time something is truncated in transit. `201` when
@@ -167,6 +177,30 @@ The same trap is why `reminders` is declared on clients that never post one.
 
 A client sends `baseSeq` — the sequence it last saw for that record. If the
 stored record has moved past it, somebody else got there first.
+
+A `baseSeq` above the server's own head is not taken at face value — a client
+cannot have seen more than has been written — so it counts as *not* being up to
+date and collides. A corrupted state file otherwise won every argument it was in.
+
+**Unless it is saying the same thing.** Before any of that, the server asks
+whether writing the record would change the row already there — same payload,
+same `categoryId`, same `deleted`, same blobs. If it would not, that is a retry
+and the answer is the sequence the record already has: nothing is written, no
+conflict is reported.
+
+That matters because a push is not idempotent from the client's side and cannot
+easily be made so. If the server applies a batch and the answer is lost on the
+way back — Wi-Fi blinking, a lid closing, this Pi restarting — the client has no
+record of the push having landed and sends exactly the same records again, at
+exactly the same `baseSeq`. Every one then collides with the version that same
+push just wrote, and by the rule below every note in the batch would be forked.
+Measured before this went in: a client that lost `.sync-state.json` and re-offered
+its library at `baseSeq 0` came back with twice as many notes, on both machines.
+
+`updatedAt` is not compared on its own. Every kind carries it *inside* the
+payload — a note's front matter, an event's encoded JSON — so comparing payloads
+already covers it, and comparing the field as well would make a record that was
+merely re-saved look like a change.
 
 **Notes keep both.** The server's version stays put and the incoming one is
 stored again under a fresh id with `conflictOf` pointing at the original. A note

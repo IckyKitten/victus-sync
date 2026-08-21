@@ -361,6 +361,97 @@ def run():
     expect(any(r["id"] == huge["id"] for r in page["records"]),
            "a record bigger than the whole budget is still served")
 
+    section("What a record has to look like before it is stored")
+    # Everything here comes from a half-written client rather than an attacker,
+    # which is a reason to be helpful about the error and no reason to skip it.
+    status, body = push([dict(record(), deleted="false")])
+    expect_equal(status, 400, "a stringly-typed `deleted` is refused")
+    expect("deleted" in str(body), "and says which field: %s" % body)
+
+    status, _ = push([dict(record(), baseSeq="12")])
+    expect_equal(status, 400, "so is a baseSeq that is not a number")
+    status, _ = push([dict(record(), baseSeq=-1)])
+    expect_equal(status, 400, "or a negative one")
+    status, _ = push([dict(record(), updatedAt="not a time at all")])
+    expect_equal(status, 400, "and an unreadable updatedAt, which used to become 1970")
+
+    # A client claiming to have seen more than the server ever wrote never
+    # collided with anything, so its edits silently won against everything.
+    settled = record(payload="first")
+    push([settled])
+    ahead = dict(settled, payload="from the future", baseSeq=9_999_999,
+                 updatedAt="2020-01-01T00:00:00Z")
+    status, body = push([ahead])
+    expect_equal(len(body["conflicts"]), 1,
+                 "a baseSeq beyond the server's own head still collides")
+
+    section("Framing the server does not read is refused, not misread")
+    # A chunked body was read as zero-length and answered "body is not JSON",
+    # which is true and useless: the client had sent a perfectly good request.
+    import http.client as _http
+    conn = _http.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+    conn.putrequest("POST", "/v1/changes")
+    conn.putheader("Authorization", "Bearer " + TOKEN)
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Transfer-Encoding", "chunked")
+    conn.endheaders()
+    payload = json.dumps({"protocol": 1, "client": "chunky", "records": []}).encode()
+    conn.send(b"%x\r\n%s\r\n0\r\n\r\n" % (len(payload), payload))
+    reply = conn.getresponse()
+    expect_equal(reply.status, 411, "chunked is answered 411, naming what is missing")
+    expect(b"Content-Length" in reply.read(), "and says so in the body")
+    conn.close()
+
+    # The server is still fine afterwards.
+    status, _ = call("GET", "/v1/health", token=None)
+    expect_equal(status, 200, "and the server carries on")
+
+    section("A push whose answer was lost is a retry, not an argument")
+    # A push is not idempotent from the client's side. If the server applies a
+    # batch and the reply is lost — Wi-Fi blinking, a lid closing — the client
+    # sends exactly the same records again at exactly the same baseSeq, and every
+    # one collides with what that same push just wrote. For notes the rule is
+    # keep-both, so a dropped reply used to fork every note in the batch.
+    retried = record(kind="note", payload="# Mitosis\n\nProphase.")
+    status, first = push([retried])
+    landed = first["applied"][0]["seq"]
+
+    status, again = push([retried])          # byte for byte, same baseSeq
+    expect_equal(status, 200, "the same push a second time is accepted")
+    expect_equal(again["conflicts"], [], "and is not reported as a conflict")
+    expect_equal(again["applied"][0]["seq"], landed,
+                 "it answers with the sequence the record already had")
+    expect(again["applied"][0].get("conflictOf") is None, "and forks nothing")
+
+    status, body = call("GET", "/v1/changes?since=%d" % (landed - 1))
+    same = [r for r in body["records"] if r["id"] == retried["id"]]
+    expect_equal(len(same), 1, "there is still exactly one of it on the server")
+    expect_equal(len([r for r in body["records"] if r.get("conflictOf") == retried["id"]]), 0,
+                 "and no second copy under a fresh id")
+
+    # The same shape from the other cause: a client that has lost its state file
+    # offers its whole library at baseSeq 0, so every record collides with itself.
+    forgetful = dict(retried, baseSeq=0)
+    status, blank = push([forgetful])
+    expect_equal(blank["conflicts"], [], "a machine that forgot where it was does not fork either")
+    expect_equal(blank["applied"][0]["seq"], landed, "and is told where the record actually is")
+
+    # But a real edit at a stale baseSeq must still fork, or this would have
+    # traded one silent loss for another.
+    edited = dict(retried, payload="# Mitosis\n\nAnaphase, actually.", baseSeq=0,
+                  updated="2027-02-02T00:00:00Z")
+    status, forked = push([edited])
+    expect_equal(len(forked["conflicts"]), 1, "a genuinely different note still collides")
+    expect(forked["applied"][0].get("conflictOf") == retried["id"],
+           "and is kept beside the original rather than replacing it")
+
+    # And a tombstone repeated is not a resurrection.
+    gone = record(kind="note", ident=retried["id"], deleted=True, payload=None,
+                  updated="2027-03-03T00:00:00Z")
+    push([gone])
+    status, twice = push([gone])
+    expect_equal(twice["conflicts"], [], "deleting something twice is not a conflict")
+
     section("Asking for only the kinds you can use")
     # A phone holds a calendar and nothing else, and was downloading every
     # lecture's transcript to keep about three per cent of what arrived.

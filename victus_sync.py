@@ -98,7 +98,15 @@ UUID_RE = re.compile(
 # --------------------------------------------------------------------------
 
 def parse_time(text):
-    """Seconds since the epoch, from the ISO 8601 the app writes.
+    """Seconds since the epoch, from the ISO 8601 the app writes, or None.
+
+    None rather than 0.0 for something it cannot read, because the two mean
+    different things and conflating them lost edits: an unparseable time became
+    1970, which loses every last-write-wins it is ever in — silently, and for
+    ever, since nothing revisits a resolved conflict. Callers that need a number
+    say what an unreadable one should count as; `check_record` refuses it
+    outright, so it only arises for a row written before that check existed.
+
 
     Hand-rolled rather than `datetime.fromisoformat`, which on Python 3.9 — the
     version on Bullseye — refuses a trailing `Z` outright. Comparing the strings
@@ -108,7 +116,7 @@ def parse_time(text):
     before it.
     """
     if not isinstance(text, str):
-        return 0.0
+        return None
     cleaned = text.strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
@@ -116,7 +124,7 @@ def parse_time(text):
         import datetime
         return datetime.datetime.fromisoformat(cleaned).timestamp()
     except (ValueError, ImportError):
-        return 0.0
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -201,34 +209,50 @@ class Store:
         arguments.append(limit + 1)
 
         with self.connect() as connection:
+            # One snapshot for both reads. Taken separately, a write landing
+            # between them produced a page whose `head` was above records the
+            # client had not been given — and a client stores `head` and asks for
+            # everything after it, so those records were skipped for ever. The
+            # connection-level fix below was not enough on its own: two
+            # statements on one connection in autocommit mode are still two
+            # snapshots.
+            connection.execute("BEGIN DEFERRED")
             rows = connection.execute(
                 "SELECT * FROM records WHERE " + clause + " ORDER BY seq LIMIT ?",
                 arguments,
-            ).fetchall()
+            )
             # Read on the same connection as the rows, so the two readings agree.
             # Taken separately, a write landing between them produced a page whose
             # `head` was above records the client had not been given — and the
             # client stores `head` and asks for everything after it, so those
             # records were skipped for ever.
+            # Walked rather than fetched. `fetchall` read every row the LIMIT
+            # allowed before a single byte was counted, so a page of five hundred
+            # records — each of which may carry 8 MB — peaked at over a gigabyte
+            # of resident memory on a machine that has one. The byte budget now
+            # bounds what is *read*, not only what is sent.
+            #
+            # Always at least one record, or something larger than the whole
+            # budget could never be sent at all.
+            records = []
+            used = 0
+            more = False
+            for row in rows:
+                if len(records) == limit:
+                    more = True
+                    break
+                record = row_to_record(row)
+                payload = record.get("payload") or ""
+                if records and used + len(payload) > MAX_PAGE_BYTES:
+                    more = True
+                    break
+                records.append(record)
+                used += len(payload)
+
             top = connection.execute("SELECT MAX(seq) AS top FROM records").fetchone()
             head = top["top"] or 0
+            connection.execute("COMMIT")
 
-        more = len(rows) > limit
-        rows = rows[:limit]
-
-        # Stop early once the page is big enough, so the size of a page is bounded
-        # by its bytes and not only by its row count. Always at least one, or a
-        # record larger than the budget could never be sent at all.
-        records = []
-        used = 0
-        for row in rows:
-            record = row_to_record(row)
-            payload = record.get("payload") or ""
-            if records and used + len(payload) > MAX_PAGE_BYTES:
-                more = True
-                break
-            records.append(record)
-            used += len(payload)
         return records, more, head
 
     def head_seq(self):
@@ -270,7 +294,27 @@ class Store:
                 ).fetchone()
 
                 base = int(record.get("baseSeq") or 0)
-                collided = existing is not None and existing["seq"] > base
+                # A sequence this server never issued is not a claim to be taken
+                # at face value. A client saying it last saw 9,999,999 — a
+                # corrupted state file, or one that has been talking to a
+                # different server — matched no stored sequence, so `collided`
+                # was false and every edit it sent won silently against whatever
+                # was here. It cannot have seen more than has been written, so
+                # this counts as not being up to date, which for a note means
+                # keeping both rather than choosing.
+                impossible = base > seq
+
+                # Before anything else: is this actually saying something new?
+                # A client that never heard the answer to a push sends the same
+                # records again, and a client that lost its state offers its
+                # whole library as though it were new. Either way the bytes are
+                # the ones already here, and the answer is the sequence they
+                # already have — not a second copy of somebody's note.
+                if existing is not None and says_the_same(existing, record):
+                    applied.append({"id": record["id"], "seq": existing["seq"]})
+                    continue
+
+                collided = existing is not None and (existing["seq"] > base or impossible)
 
                 if collided and record["kind"] == "note" and not record.get("deleted"):
                     seq += 1
@@ -285,8 +329,11 @@ class Store:
                     continue
 
                 if collided:
-                    theirs = parse_time(existing["updated_at"])
-                    mine = parse_time(record.get("updatedAt", ""))
+                    # A stored row from before `updatedAt` was checked can still
+                    # be unreadable; it counts as the beginning of time, which is
+                    # the same answer as before and now only reachable that way.
+                    theirs = parse_time(existing["updated_at"]) or 0.0
+                    mine = parse_time(record.get("updatedAt", "")) or 0.0
                     # Ties break on the id so that two clients resolving the
                     # same collision independently reach the same answer. Left
                     # to chance, they would each keep their own and push it
@@ -355,6 +402,44 @@ class Store:
 def new_uuid():
     import uuid
     return str(uuid.uuid4()).upper()
+
+
+def says_the_same(existing, record):
+    """Whether writing `record` would change the row that is already there.
+
+    The point of asking is that a push is not idempotent from the client's side
+    and cannot easily be made so. If the server applies a batch and the answer is
+    lost on the way back — Wi-Fi blinking, a lid closing, the Pi restarting — the
+    client has no record of the push having landed and sends exactly the same
+    records again on the next tick, at exactly the same `baseSeq`. Every one of
+    them then collides with the version the server has just written from that
+    same push, and for notes the rule is to keep both. A dropped reply forked
+    every note in the batch, on every machine.
+
+    The same thing happens for a different reason when `.sync-state.json` is lost
+    or unreadable: the client falls back to an empty state and offers its whole
+    library at `baseSeq 0`, so every record collides with itself.
+
+    Comparing what is actually being said settles both. Identical bytes are a
+    retry, not an argument, and the honest answer to a retry is the sequence the
+    record already has.
+
+    `updatedAt` is deliberately not compared on its own: for every kind it is
+    carried *inside* the payload — a note's front matter, an event's encoded JSON
+    — so payload equality already implies it. Comparing the column as well would
+    make a record that was merely re-saved look like a change, which is the loop
+    a separate fix on the Mac has just been through.
+    """
+    if bool(existing["deleted"]) != bool(record.get("deleted")):
+        return False
+    if existing["category_id"] != record.get("categoryId"):
+        return False
+    if bool(record.get("deleted")):
+        # A tombstone says one thing and the row already says it.
+        return True
+    if existing["payload"] != record.get("payload"):
+        return False
+    return json.loads(existing["blobs"]) == record.get("blobs", [])
 
 
 def write_record(connection, record, seq, origin):
@@ -430,6 +515,25 @@ def check_record(record):
     if category is not None and not UUID_RE.match(str(category)):
         return "categoryId is not a UUID"
 
+    # A JSON boolean, not anything Python finds truthy. `"deleted": "false"` is a
+    # string, a string is truthy, and it tombstoned the record — while every
+    # check below it was skipped, so the payload was never even looked at. A
+    # client with a stringly-typed encoder deleted the library it meant to send.
+    if not isinstance(record.get("deleted", False), bool):
+        return "deleted must be true or false"
+
+    # The sequence a client claims to have seen. Checked here because `apply`
+    # reads it as an integer and a string or a float would raise inside the write
+    # lock, and because a client cannot fix what it is never told about.
+    base = record.get("baseSeq", 0)
+    if not isinstance(base, int) or isinstance(base, bool) or base < 0:
+        return "baseSeq must be a whole number, zero or more"
+
+    # An unparseable time used to become 1970, which loses every last-write-wins
+    # it is ever in — silently, and for ever, since nothing ever revisits it.
+    if parse_time(record.get("updatedAt", "")) is None:
+        return "updatedAt must be an ISO 8601 time"
+
     if record.get("deleted"):
         return None
 
@@ -466,6 +570,16 @@ class Handler(BaseHTTPRequestHandler):
 
     server_version = "victus-sync/1"
     protocol_version = "HTTP/1.1"
+
+    # A connection that says nothing does not get to keep a thread for ever.
+    #
+    # `ThreadingHTTPServer` gives each connection a thread and nothing timed one
+    # out, so anything that opened a socket and stopped — a laptop that slept
+    # mid-request, a port scanner, a proxy that lost interest — parked a thread
+    # until the process restarted. `BaseHTTPRequestHandler` honours this as the
+    # socket timeout. Generous, because the Pi is at the far end of a tailnet and
+    # a slow link is not a stalled one.
+    timeout = 30
 
     # -- plumbing --------------------------------------------------------
 
@@ -520,6 +634,39 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return -1
 
+    def drain(self, length):
+        """Reads and throws away a request body nobody is going to look at.
+
+        An early answer — 401, 404, 413 — used to return without reading what the
+        client was in the middle of sending, and on a keep-alive connection the
+        unread bytes are then parsed as the *next* request. What the client sees
+        is one refusal followed by something incoherent.
+
+        Capped, because the 413 path exists precisely because the declared length
+        may be absurd; past the cap the connection is closed instead, which is the
+        honest way to stop listening.
+        """
+        remaining = min(max(length, 0), 2 * 1024 * 1024)
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+        if length > 2 * 1024 * 1024:
+            self.close_connection = True
+
+    def refuses_framing(self):
+        """Whether the body is framed in a way this server does not read.
+
+        Chunked bodies were read as a zero-length one and answered "body is not
+        JSON", which is true and useless — the client had sent a perfectly good
+        request in a framing nobody here understands. 411 says what is actually
+        wrong, and closing stops the unread chunks being read as the next
+        request.
+        """
+        encoding = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        return encoding not in ("", "identity")
+
     # -- routes ----------------------------------------------------------
 
     # Every route goes through here.
@@ -566,6 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if not self.authorised():
+            self.drain(self.body_bytes())
             return self.fail(401, "bad or missing bearer token")
 
         if url.path == "/v1/changes":
@@ -647,10 +795,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def route_put(self):
+        # Framing first: an unread body is read as the next request.
+        if self.refuses_framing():
+            self.close_connection = True
+            return self.fail(411, "a Content-Length is required; chunked bodies are not read")
         if not self.authorised():
+            self.drain(self.body_bytes())
             return self.fail(401, "bad or missing bearer token")
         url = urlparse(self.path)
         if not url.path.startswith("/v1/blobs/"):
+            self.drain(self.body_bytes())
             return self.fail(404, "no such endpoint")
 
         digest = url.path[len("/v1/blobs/"):]
@@ -684,14 +838,21 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
 
     def route_post(self):
+        # Framing first: an unread body is read as the next request.
+        if self.refuses_framing():
+            self.close_connection = True
+            return self.fail(411, "a Content-Length is required; chunked bodies are not read")
         if not self.authorised():
+            self.drain(self.body_bytes())
             return self.fail(401, "bad or missing bearer token")
         url = urlparse(self.path)
         if url.path != "/v1/changes":
+            self.drain(self.body_bytes())
             return self.fail(404, "no such endpoint")
 
         length = self.body_bytes()
         if length < 0 or length > MAX_PAYLOAD_BYTES * 4:
+            self.close_connection = True
             return self.fail(413, "push is too large")
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
