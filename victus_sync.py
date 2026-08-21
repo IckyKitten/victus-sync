@@ -35,6 +35,7 @@ accident, and so the logs say which client did what.
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -44,6 +45,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -71,6 +73,18 @@ MAX_BLOB_BYTES = 512 * 1024 * 1024
 # client's job; this is only here so a runaway loop can't ask the Pi to hold an
 # unbounded list in memory.
 MAX_BATCH = 500
+
+# And how much of a *pull* it will build at once. `MAX_BATCH` alone bounds the
+# row count and not the size, and a row may carry `MAX_PAYLOAD_BYTES`, so a page
+# of 500 was allowed to be four gigabytes. Measured on a real library it did not
+# need anything like that to hurt: one default pull of a term's lectures peaked
+# at over a gigabyte of resident memory, on a machine that has one.
+#
+# 4 MB rather than something smaller because the cost of a page is a round trip,
+# and over a relayed tailnet connection a 256 KB budget turned one catch-up into
+# four hundred of them and took 40% longer. A page always carries at least one
+# record, so a single large one still travels.
+MAX_PAGE_BYTES = 4 * 1024 * 1024
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 UUID_RE = re.compile(
@@ -159,22 +173,63 @@ class Store:
 
     # -- records ---------------------------------------------------------
 
-    def changes_since(self, since, limit):
+    def changes_since(self, since, limit, kinds=None):
         """Every record with a sequence number above `since`, oldest first.
 
         Ordered by sequence and not by time. The sequence is the only thing that
         is guaranteed to move forward: a client's clock can be wrong, and a
         laptop that was closed over a weekend will push edits stamped before
         changes the server already has.
+
+        `kinds` narrows it to the kinds a client can actually use. A phone that
+        holds a calendar and nothing else was downloading every lecture's
+        transcript to keep about three per cent of what arrived.
+
+        **A deletion is always sent, whatever the filter says.** A tombstone
+        carries no kind worth trusting — the Mac spells every one of them `note`,
+        deliberately, because by the time a record is deleted the client no
+        longer has the thing to ask. Filtering on that field would leave a phone
+        showing a lecture that was cancelled a fortnight ago, which is the exact
+        class of quiet cross-client disagreement this protocol exists to avoid.
         """
+        clause = "seq > ?"
+        arguments = [since]
+        if kinds:
+            # `deleted` first, so a tombstone survives the filter.
+            clause += " AND (deleted = 1 OR kind IN (%s))" % ",".join("?" * len(kinds))
+            arguments.extend(sorted(kinds))
+        arguments.append(limit + 1)
+
         with self.connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM records WHERE seq > ? ORDER BY seq LIMIT ?",
-                (since, limit + 1),
+                "SELECT * FROM records WHERE " + clause + " ORDER BY seq LIMIT ?",
+                arguments,
             ).fetchall()
+            # Read on the same connection as the rows, so the two readings agree.
+            # Taken separately, a write landing between them produced a page whose
+            # `head` was above records the client had not been given — and the
+            # client stores `head` and asks for everything after it, so those
+            # records were skipped for ever.
+            top = connection.execute("SELECT MAX(seq) AS top FROM records").fetchone()
+            head = top["top"] or 0
+
         more = len(rows) > limit
         rows = rows[:limit]
-        return [row_to_record(row) for row in rows], more
+
+        # Stop early once the page is big enough, so the size of a page is bounded
+        # by its bytes and not only by its row count. Always at least one, or a
+        # record larger than the budget could never be sent at all.
+        records = []
+        used = 0
+        for row in rows:
+            record = row_to_record(row)
+            payload = record.get("payload") or ""
+            if records and used + len(payload) > MAX_PAGE_BYTES:
+                more = True
+                break
+            records.append(record)
+            used += len(payload)
+        return records, more, head
 
     def head_seq(self):
         with self.connect() as connection:
@@ -417,13 +472,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), fmt % args))
 
+    # Below this, compressing costs more than it saves — the header alone is a
+    # fair fraction of a small page, and the Pi's CPU is the scarce thing here.
+    GZIP_THRESHOLD = 1024
+
     def send_json(self, status, body):
         encoded = json.dumps(body).encode("utf-8")
-        self.send_response(status)
+
+        # A first sync is tens of megabytes of JSON, which is mostly prose and
+        # compresses about six to one. Level 1 rather than the default: on a Pi
+        # the difference between level 1 and level 6 is most of the CPU for a few
+        # per cent of the size, and this is a machine that has to serve while it
+        # does it. Both clients already send `Accept-Encoding` and decode the
+        # answer without being asked to, so nothing on either side changes.
+        if len(encoded) >= self.GZIP_THRESHOLD and self.wants_gzip():
+            encoded = gzip.compress(encoded, compresslevel=1)
+            self.send_response(status)
+            self.send_header("Content-Encoding", "gzip")
+        else:
+            self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+    def wants_gzip(self):
+        offered = self.headers.get("Accept-Encoding", "")
+        return any(part.strip().split(";")[0] == "gzip" for part in offered.split(","))
 
     def fail(self, status, message):
         self.send_json(status, {"error": message})
@@ -447,7 +522,38 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes ----------------------------------------------------------
 
+    # Every route goes through here.
+    #
+    # `BaseHTTPRequestHandler` lets an exception out into its own socket loop,
+    # which closes the connection with no status line at all — so a client sees a
+    # transport failure, reports the server as offline, and `/v1/health` goes on
+    # saying everything is fine. A 500 with a body is a far better answer: the
+    # client knows the server is there and knows the request was the problem.
+    def guarded(self, route):
+        try:
+            route()
+        except Exception:
+            traceback.print_exc()
+            try:
+                self.fail(500, "the server hit an internal error")
+            except Exception:
+                # The response is already part-written, or the client has gone.
+                # Nothing useful is left to say.
+                pass
+
     def do_GET(self):
+        self.guarded(self.route_get)
+
+    def do_HEAD(self):
+        self.guarded(self.route_head)
+
+    def do_PUT(self):
+        self.guarded(self.route_put)
+
+    def do_POST(self):
+        self.guarded(self.route_post)
+
+    def route_get(self):
         url = urlparse(self.path)
         if url.path == "/v1/health":
             # Deliberately outside the token check, so that "is it up?" and "is
@@ -463,17 +569,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(401, "bad or missing bearer token")
 
         if url.path == "/v1/changes":
-            query = parse_qs(url.query)
+            # Blanks kept, so `?kinds=` is seen and refused rather than reading
+            # as "no filter at all". An empty filter is a client bug — it asks
+            # for nothing — and it should be told, not quietly given everything.
+            query = parse_qs(url.query, keep_blank_values=True)
             try:
                 since = int(query.get("since", ["0"])[0])
                 limit = int(query.get("limit", ["200"])[0])
             except ValueError:
                 return self.fail(400, "since and limit must be whole numbers")
             limit = max(1, min(limit, MAX_BATCH))
-            records, more = self.server.store.changes_since(since, limit)
+
+            # Absent means everything, so an older client is unaffected and this
+            # needs no protocol bump.
+            kinds = None
+            raw = query.get("kinds", [None])[0]
+            if raw is not None:
+                kinds = {k for k in raw.split(",") if k}
+                unknown = sorted(kinds - KINDS)
+                if unknown or not kinds:
+                    return self.fail(400, "kinds must be a comma-separated list of "
+                                          + ", ".join(sorted(KINDS)))
+
+            records, more, head = self.server.store.changes_since(since, limit, kinds)
             return self.send_json(200, {
                 "records": records,
-                "head": self.server.store.head_seq(),
+                "head": head,
                 "more": more,
             })
 
@@ -482,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.fail(404, "no such endpoint")
 
-    def do_HEAD(self):
+    def route_head(self):
         url = urlparse(self.path)
         if not self.authorised():
             self.send_response(401)
@@ -525,7 +646,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
 
-    def do_PUT(self):
+    def route_put(self):
         if not self.authorised():
             return self.fail(401, "bad or missing bearer token")
         url = urlparse(self.path)
@@ -562,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
                 break
             remaining -= len(chunk)
 
-    def do_POST(self):
+    def route_post(self):
         if not self.authorised():
             return self.fail(401, "bad or missing bearer token")
         url = urlparse(self.path)

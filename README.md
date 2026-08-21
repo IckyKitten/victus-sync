@@ -55,9 +55,12 @@ two questions with two answers.
 {"ok": true, "protocol": 1, "head": 412}
 ```
 
-### `GET /v1/changes?since=<seq>&limit=<n>`
+### `GET /v1/changes?since=<seq>&limit=<n>&kinds=<a,b>`
 
-Records with a sequence number above `since`, oldest first. `limit` caps at 500.
+Records with a sequence number above `since`, oldest first. `limit` caps at 500,
+and a page is capped by size as well — a record may carry 8 MB, so 500 of them
+would be gigabytes, and the Pi builds the page in memory. A short page is normal
+and means nothing beyond "that was enough for now".
 
 ```json
 {"records": [ ... ], "head": 412, "more": false}
@@ -66,6 +69,24 @@ Records with a sequence number above `since`, oldest first. `limit` caps at 500.
 Page by passing the last record's `seq` as the next `since`. Ordering is by
 sequence and never by time: a client's clock can be wrong, and a laptop closed
 over a weekend pushes edits stamped before changes the server already has.
+
+`kinds` is optional and narrows the answer to a comma-separated list of the kinds
+a client can actually use — `?kinds=event,category` for something that holds a
+calendar and nothing else. Omitting it means everything, so a client that has
+never heard of it is unaffected and this needed no protocol bump. An unknown kind
+is a `400` rather than an empty answer, because a typo that silently syncs
+nothing is worse than one that complains.
+
+**A deletion is served whatever `kinds` says.** A tombstone carries no kind worth
+trusting — the Mac spells every one of them `note`, deliberately, because by the
+time a record is deleted the client no longer has the thing to ask what it was.
+A server that filtered on that field would leave a phone showing a lecture
+cancelled a fortnight ago, so it does not.
+
+Responses are gzipped when the client sends `Accept-Encoding: gzip` and the body
+is worth it. A first sync is tens of megabytes of mostly prose and compresses
+about six to one; level 1 rather than the default, because on a Pi the difference
+between level 1 and level 6 is most of the CPU for a few per cent of the size.
 
 ### `POST /v1/changes`
 
@@ -102,6 +123,45 @@ content-addressed the first time something is truncated in transit. `201` when
 stored, `200` when it was already there. `GET` serves them back with a
 `Cache-Control: immutable`, because the name *is* the contents and they can
 never change.
+
+## What a repeating event means
+
+The server does not read a payload, so this is the one part of the calendar it
+cannot keep clients honest about. It is written here because this file is the
+contract, and because getting it wrong loses somebody's timetable.
+
+An event that repeats is stored **once**, not once per week. Its payload
+carries the rule and three fields that qualify it:
+
+```json
+{
+  "recurrence": "weekly",          // weekly | fortnightly | monthly; absent means a one-off
+  "exceptions": ["2026-03-23T00:00:00Z"],   // dates this series skips
+  "recurrenceEnd": "2026-03-29T00:00:00Z",  // the last day it may come round on
+  "seriesID": "3F2A9C1E-..."       // on a date pulled out of a series to be changed alone
+}
+```
+
+`exceptions` and `recurrenceEnd` are both matched **by day, in the reader's own
+calendar**, not by instant. They say "this date is dealt with separately" and
+"the series stops here", and both have to go on meaning that after the series is
+moved to a different time of day.
+
+That is what makes deleting a date of a series three different things, and every
+client has to offer all three by these names, because two clients disagreeing
+about what "delete" means is somebody's term gone:
+
+| Answer | What it writes |
+|---|---|
+| **This event** | Appends the date to `exceptions`. The series is otherwise untouched. |
+| **Future events** | Sets `recurrenceEnd` to the day *before* the one deleted, and deletes every event whose `seriesID` names this series and whose start is on or after it. An end only ever comes earlier: a series already stopped in March is not handed back April. Cutting at its own first date is deleting the series. |
+| **All events** | Tombstones the series and every event whose `seriesID` names it, past dates included. |
+
+A client that does not understand `recurrenceEnd` yet must still **carry it**.
+Records are read into a struct and written back out, so a field a client doesn't
+declare is dropped the moment anything else in that category is edited there —
+and a series stopped in December would quietly start repeating into next year.
+The same trap is why `reminders` is declared on clients that never post one.
 
 ## Conflicts
 

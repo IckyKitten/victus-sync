@@ -327,12 +327,119 @@ def run():
     expect_equal(sorted(seen), sorted(r["id"] for r in body["records"]),
                  "and paging through it all sees every record exactly once")
 
+    section("A page is bounded by its size, not only by its count")
+    # `limit` bounds rows and a row may carry 8 MB, so a page of 500 was allowed
+    # to be gigabytes. On the Pi that is the difference between serving a term of
+    # lectures and being killed for it.
+    fat = "x" * (700 * 1024)
+    push([record(payload=fat) for _ in range(12)])
+    status, body = call("GET", "/v1/changes?since=0&limit=500")
+    expect_equal(status, 200, "a pull of oversized records still answers")
+    served = sum(len(r["payload"] or "") for r in body["records"])
+    expect(served <= victus_sync.MAX_PAGE_BYTES + len(fat),
+           "and stops once the page is big enough (%d bytes)" % served)
+    expect_equal(body["more"], True, "saying there is more to come")
+
+    # The client pages on `more` and the last seq, so a short page must not lose
+    # anything — this is the check that the cap did not silently drop records.
+    seen, cursor = [], 0
+    while True:
+        status, page = call("GET", "/v1/changes?since=%d&limit=500" % cursor)
+        seen.extend(r["id"] for r in page["records"])
+        if not page["more"] or not page["records"]:
+            break
+        cursor = page["records"][-1]["seq"]
+    expect_equal(len(seen), len(set(seen)), "paging past the cap repeats nothing")
+    expect(len(seen) >= 12, "and reaches every oversized record")
+
+    # A single record above the budget still has to travel, or it could never be
+    # sent at all.
+    before_huge = httpd.store.head_seq()
+    huge = record(payload="y" * (5 * 1024 * 1024))
+    push([huge])
+    status, page = call("GET", "/v1/changes?since=%d&limit=500" % before_huge)
+    expect(any(r["id"] == huge["id"] for r in page["records"]),
+           "a record bigger than the whole budget is still served")
+
+    section("Asking for only the kinds you can use")
+    # A phone holds a calendar and nothing else, and was downloading every
+    # lecture's transcript to keep about three per cent of what arrived.
+    only_events = uuid()
+    push([record(kind="event", ident=only_events, payload='{"title":"Lecture"}'),
+          record(kind="lecture", payload='{"title":"an hour of transcript"}'),
+          record(kind="note", payload="# notes"),
+          record(kind="category", payload='{"name":"Biology"}')])
+    mark = httpd.store.head_seq() - 4
+
+    status, body = call("GET", "/v1/changes?since=%d&kinds=event,category" % mark)
+    expect_equal(status, 200, "a filtered pull is served")
+    kinds = sorted({r["kind"] for r in body["records"]})
+    expect_equal(kinds, ["category", "event"], "and holds only what was asked for")
+
+    status, body = call("GET", "/v1/changes?since=%d" % mark)
+    expect_equal(len(body["records"]), 4, "asking for nothing in particular still gets everything")
+
+    # The trap. A tombstone carries no kind worth trusting — the Mac spells every
+    # one of them `note` — so filtering on that field would leave a phone showing
+    # a lecture cancelled a fortnight ago.
+    before_delete = httpd.store.head_seq()
+    push([record(kind="note", ident=only_events, deleted=True, payload=None,
+                 base=0, updated="2027-01-01T00:00:00Z")])
+    status, body = call("GET", "/v1/changes?since=%d&kinds=event,category" % before_delete)
+    deletions = [r for r in body["records"] if r["deleted"]]
+    expect_equal(len(deletions), 1, "a deletion reaches a filtered client anyway")
+    expect_equal(deletions[0]["id"], only_events, "and it is the one that was deleted")
+
+    status, _ = call("GET", "/v1/changes?kinds=lectures")
+    expect_equal(status, 400, "a kind it does not know is refused rather than silently empty")
+    status, _ = call("GET", "/v1/changes?kinds=")
+    expect_equal(status, 400, "and so is an empty list, which would mean nothing at all")
+
+    section("Compressing what is worth compressing")
+    # A first sync is tens of megabytes of JSON, and it is mostly prose.
+    import urllib.request as _request
+    def raw_get(path, encoding):
+        req = _request.Request(BASE + path, method="GET")
+        req.add_header("Authorization", "Bearer " + TOKEN)
+        if encoding:
+            req.add_header("Accept-Encoding", encoding)
+        with _request.urlopen(req) as response:
+            return response.headers.get("Content-Encoding"), len(response.read())
+
+    push([record(payload="Prophase, then metaphase, then anaphase. " * 400)
+          for _ in range(8)])
+    plain_encoding, plain_size = raw_get("/v1/changes?since=0&limit=500", None)
+    gzip_encoding, gzip_size = raw_get("/v1/changes?since=0&limit=500", "gzip")
+    expect_equal(plain_encoding, None, "a client that does not ask gets it uncompressed")
+    expect_equal(gzip_encoding, "gzip", "and one that asks gets gzip")
+    expect(gzip_size * 3 < plain_size,
+           "which is worth doing (%d bytes against %d)" % (gzip_size, plain_size))
+
+    # urllib decodes it transparently, which is the whole reason no client needed
+    # changing — so what comes back through `call` has to be the same records.
+    _, compressed_body = call("GET", "/v1/changes?since=0&limit=500")
+    expect(len(compressed_body["records"]) > 0, "and it still decodes to real records")
+
+    status, body = call("GET", "/v1/health", token=None)
+    expect_equal(status, 200, "something small is left alone")
+
+    section("A route that goes wrong answers, rather than hanging up")
+    # Left to itself, an exception escapes into BaseHTTPRequestHandler's socket
+    # loop and the connection closes with no status line at all: the client calls
+    # that offline, and /v1/health goes on saying everything is fine.
+    status, _ = call("POST", "/v1/changes", raw=b'"a string, not an object"')
+    expect(status in (400, 500), "a JSON body that is not an object gets a status (%s)" % status)
+    status, _ = call("POST", "/v1/changes", raw=b'[1, 2, 3]')
+    expect(status in (400, 500), "and so does an array")
+    status, body = call("GET", "/v1/health", token=None)
+    expect_equal(status, 200, "and the server is still serving afterwards")
+
     section("Surviving a restart")
     head = httpd.store.head_seq()
     reopened = victus_sync.Store(root)
     expect_equal(reopened.head_seq(), head,
                  "the sequence picks up where it left off, so nothing is handed out twice")
-    records, _ = reopened.changes_since(0, 500)
+    records, _, _ = reopened.changes_since(0, 500)
     expect(len(records) > 0, "and the library is still there")
 
     section("The token file")
