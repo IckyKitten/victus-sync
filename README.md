@@ -146,16 +146,33 @@ carries the rule and three fields that qualify it:
 ```json
 {
   "recurrence": "weekly",          // weekly | fortnightly | monthly; absent means a one-off
-  "exceptions": ["2026-03-23T00:00:00Z"],   // dates this series skips
-  "recurrenceEnd": "2026-03-29T00:00:00Z",  // the last day it may come round on
+  "exceptionDays": ["2026-03-23"], // dates this series skips
+  "lastDay": "2026-03-29",         // the last day it may come round on
+  "exceptions": ["2026-03-23T00:00:00Z"],   // the same, for clients written before the day fields
+  "recurrenceEnd": "2026-03-29T00:00:00Z",  // likewise
   "seriesID": "3F2A9C1E-..."       // on a date pulled out of a series to be changed alone
 }
 ```
 
-`exceptions` and `recurrenceEnd` are both matched **by day, in the reader's own
-calendar**, not by instant. They say "this date is dealt with separately" and
-"the series stops here", and both have to go on meaning that after the series is
-moved to a different time of day.
+These say "this date is dealt with separately" and "the series stops here", and
+both have to go on meaning that after the series is moved to a different time of
+day. They are therefore about **days**, and a day is what is now written down:
+`exceptionDays` and `lastDay` are plain `YYYY-MM-DD` strings, with no zone and no
+instant to reinterpret.
+
+The instants are still written beside them, and still read when the day fields are
+absent, because a client written before this existed reads only those. **Prefer
+the day field when it is present**, on both sides: a writer emits both, a reader
+takes `exceptionDays` over `exceptions` and `lastDay` over `recurrenceEnd`.
+
+The instants alone were wrong across a time zone, and the failure is quiet. An
+exception written in Britain during BST is stored as midnight *local*, which is
+23:00Z the day before; a phone in New York reads that instant as the previous
+evening and so as the previous **day**. The cancelled lecture reappears and the
+day before it disappears, with nothing anywhere to say which client is right.
+Reinterpreting the existing instants as UTC would have been worse than leaving
+them alone — it breaks the case that currently works — which is why this adds
+fields rather than changing what the old ones mean.
 
 That is what makes deleting a date of a series three different things, and every
 client has to offer all three by these names, because two clients disagreeing
@@ -167,7 +184,8 @@ about what "delete" means is somebody's term gone:
 | **Future events** | Sets `recurrenceEnd` to the day *before* the one deleted, and deletes every event whose `seriesID` names this series and whose start is on or after it. An end only ever comes earlier: a series already stopped in March is not handed back April. Cutting at its own first date is deleting the series. |
 | **All events** | Tombstones the series and every event whose `seriesID` names it, past dates included. |
 
-A client that does not understand `recurrenceEnd` yet must still **carry it**.
+A client that does not understand `lastDay`, `exceptionDays` or `recurrenceEnd`
+yet must still **carry them**.
 Records are read into a struct and written back out, so a field a client doesn't
 declare is dropped the moment anything else in that category is edited there —
 and a series stopped in December would quietly start repeating into next year.
